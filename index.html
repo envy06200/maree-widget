@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Marée · ma position</title>
+<style>
+:root{--bg:#0b1d2e;--card:#11293f;--fg:#e8f1f8;--muted:#8fa9bf;--accent:#3ec1d3;--low:#f2a65a}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:radial-gradient(circle at top,#15406a,var(--bg));color:var(--fg);min-height:100vh;display:flex;justify-content:center;align-items:flex-start;padding:16px}
+.card{width:100%;max-width:420px;background:var(--card);border-radius:20px;padding:20px;box-shadow:0 10px 30px rgba(0,0,0,.35)}
+h1{font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin:0 0 6px}
+#status{font-size:13px;color:var(--muted);min-height:18px}
+.now{font-size:56px;font-weight:700;margin:8px 0 0;line-height:1}
+.unit{font-size:20px;color:var(--muted)}
+.trend{font-size:16px;color:var(--accent);margin-top:6px}
+svg{width:100%;height:160px;margin-top:12px}
+.ext{display:flex;gap:10px;margin-top:14px}
+.ext div{flex:1;background:rgba(255,255,255,.05);border-radius:12px;padding:10px;font-size:13px}
+.ext small{color:var(--muted);display:block;margin-bottom:4px}
+.ext b{font-size:15px;font-weight:600}
+.ext .low b{color:var(--low)}
+.meta{font-size:12px;color:var(--muted);margin-top:14px;line-height:1.5}
+button{background:var(--accent);color:#052231;border:0;border-radius:10px;padding:8px 12px;font-weight:600;cursor:pointer;font-size:13px}
+button.ghost{background:transparent;color:var(--muted);border:1px solid #2b4a66;margin-top:10px}
+input{width:100%;padding:9px;border-radius:10px;border:1px solid #2b4a66;background:var(--bg);color:var(--fg);margin:8px 0;font-size:14px}
+.hidden{display:none}
+.err{color:#ff8a8a;font-size:14px;margin-top:10px}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Marée · ma position</h1>
+  <div id="status">Localisation en cours…</div>
+
+  <div id="main" class="hidden">
+    <div class="now"><span id="h">–</span><span class="unit"> m</span></div>
+    <div class="trend" id="trend"></div>
+    <svg id="chart" viewBox="0 0 400 160"></svg>
+    <div class="ext">
+      <div><small>Prochaine pleine mer</small><b id="high">–</b></div>
+      <div class="low"><small>Prochaine basse mer</small><b id="low">–</b></div>
+    </div>
+    <div class="meta">Courbe : 6 h passées → 24 h à venir · points = extrêmes · trait = maintenant</div>
+    <button class="ghost" id="keyBtn">Changer la clé API</button>
+  </div>
+
+  <div id="setup" class="hidden">
+    <p class="meta" style="margin-top:0">Pour récupérer les marées, entrez une clé API gratuite WorldTides (worldtides.info). Elle est stockée uniquement dans ce navigateur.</p>
+    <input id="key" placeholder="clé API WorldTides" autocomplete="off">
+    <button id="saveKey">Enregistrer</button>
+  </div>
+
+  <div class="err" id="err"></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const KEY_STORE = 'worldtides_key';
+const CACHE = 'tides_';
+const REFRESH_MS = 6 * 3600 * 1000;   // recharge les marées toutes les 6 h
+const MOVE_KM = 2;                    // recharge si on bouge de plus de 2 km
+
+let pos = null;          // {lat, lon, acc}
+let lastFetchPos = null; // position de la dernière requête
+let data = null;         // {heights:[{t,h}], extremes:[{t,h,type}]}
+
+function showErr(msg){ $('err').textContent = msg || ''; }
+
+function dist(a, b){
+  const R = 6371, r = x => x * Math.PI / 180;
+  const dLat = r(b.lat - a.lat), dLon = r(b.lon - a.lon);
+  const h = Math.sin(dLat/2)**2 + Math.cos(r(a.lat)) * Math.cos(r(b.lat)) * Math.sin(dLon/2)**2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+
+// Position
+if (!navigator.geolocation) {
+  $('status').textContent = 'Géolocalisation non disponible dans ce navigateur.';
+} else {
+  navigator.geolocation.watchPosition(p => {
+    pos = { lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy };
+    if (!lastFetchPos || dist(lastFetchPos, pos) > MOVE_KM) {
+      lastFetchPos = pos;
+      fetchTides(pos);
+    } else if (data) {
+      show();
+    }
+  }, e => {
+    $('status').textContent = '';
+    showErr('Position indisponible : ' + e.message);
+  }, { enableHighAccuracy: false, maximumAge: 60000, timeout: 20000 });
+}
+
+// Clé API
+$('saveKey').onclick = () => {
+  const k = $('key').value.trim();
+  if (!k) return;
+  localStorage.setItem(KEY_STORE, k);
+  $('setup').classList.add('hidden');
+  showErr('');
+  if (pos) fetchTides(pos);
+};
+$('keyBtn').onclick = () => {
+  $('key').value = localStorage.getItem(KEY_STORE) || '';
+  $('setup').classList.remove('hidden');
+};
+
+// Données de marée
+async function fetchTides(p){
+  const key = localStorage.getItem(KEY_STORE);
+  if (!key) {
+    $('status').textContent = '';
+    $('setup').classList.remove('hidden');
+    return;
+  }
+  const lat = p.lat.toFixed(2), lon = p.lon.toFixed(2);
+  const ck = CACHE + lat + ',' + lon;
+  const cached = JSON.parse(localStorage.getItem(ck) || 'null');
+  if (cached && Date.now() - cached.fetched < REFRESH_MS) {
+    data = cached; show(); return;
+  }
+  $('status').textContent = 'Chargement des marées…';
+  showErr('');
+  try {
+    const url = `https://www.worldtides.info/api/v3?heights&extremes&step=900&days=3` +
+                `&lat=${lat}&lon=${lon}&key=${encodeURIComponent(key)}`;
+    const r = await fetch(url);
+    const j = await r.json();
+    if (!r.ok || j.error) throw new Error(j.error || ('HTTP ' + r.status));
+    data = {
+      fetched: Date.now(),
+      heights: j.heights.map(x => ({ t: x.dt * 1000, h: x.height })).sort((a,b) => a.t - b.t),
+      extremes: j.extremes.map(x => ({ t: x.dt * 1000, h: x.height, type: x.type })).sort((a,b) => a.t - b.t)
+    };
+    localStorage.setItem(ck, JSON.stringify(data));
+    show();
+  } catch (e) {
+    $('status').textContent = '';
+    showErr('Erreur marée : ' + e.message);
+  }
+}
+
+// Hauteur interpolée à l'instant t
+function heightAt(t){
+  const H = data.heights;
+  if (!H.length) return null;
+  if (t <= H[0].t) return H[0].h;
+  if (t >= H[H.length-1].t) return H[H.length-1].h;
+  let lo = 0, hi = H.length - 1;
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (H[m].t <= t) lo = m; else hi = m; }
+  const a = H[lo], b = H[hi];
+  return a.h + (b.h - a.h) * (t - a.t) / (b.t - a.t);
+}
+
+function fmtExt(e){
+  if (!e) return '–';
+  const time = new Date(e.t).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+  const mins = Math.max(0, Math.round((e.t - Date.now()) / 60000));
+  const hh = Math.floor(mins / 60), mm = String(mins % 60).padStart(2, '0');
+  return `${time} · ${e.h.toFixed(2)} m<br><span style="color:#8fa9bf;font-weight:400">dans ${hh}h${mm}</span>`;
+}
+
+function drawChart(now){
+  const W = 400, H = 160, pad = 12;
+  const t0 = now - 6*3600e3, t1 = now + 24*3600e3;
+  const pts = data.heights.filter(p => p.t >= t0 && p.t <= t1);
+  if (pts.length < 2) { $('chart').innerHTML = ''; return; }
+  const hs = pts.map(p => p.h), min = Math.min(...hs), max = Math.max(...hs);
+  const X = t => (t - t0) / (t1 - t0) * W;
+  const Y = h => H - pad - (h - min) / ((max - min) || 1) * (H - 2*pad);
+  const d = pts.map((p, i) => (i ? 'L' : 'M') + X(p.t).toFixed(1) + ' ' + Y(p.h).toFixed(1)).join(' ');
+  const ext = data.extremes.filter(e => e.t >= t0 && e.t <= t1).map(e =>
+    `<circle cx="${X(e.t).toFixed(1)}" cy="${Y(e.h).toFixed(1)}" r="3.5" fill="${e.type === 'High' ? '#3ec1d3' : '#f2a65a'}"/>`
+  ).join('');
+  $('chart').innerHTML =
+    `<path d="${d} L${W} ${H} L0 ${H} Z" fill="rgba(62,193,211,.12)"/>` +
+    `<path d="${d}" fill="none" stroke="#3ec1d3" stroke-width="2"/>` +
+    ext +
+    `<line x1="${X(now).toFixed(1)}" x2="${X(now).toFixed(1)}" y1="0" y2="${H}" stroke="#fff" stroke-dasharray="4 4" opacity=".6"/>`;
+}
+
+function show(){
+  if (!data || !pos) return;
+  const now = Date.now();
+  const h = heightAt(now), h2 = heightAt(now + 15*60e3);
+  $('status').textContent = `Position : ${pos.lat.toFixed(3)}, ${pos.lon.toFixed(3)} (±${Math.round(pos.acc)} m)`;
+  $('main').classList.remove('hidden');
+  $('h').textContent = h == null ? '–' : h.toFixed(2);
+  $('trend').textContent = h2 == null ? '' : (h2 > h ? '↑ Marée montante' : '↓ Marée descendante');
+  const nextH = data.extremes.find(e => e.t > now && e.type === 'High');
+  const nextL = data.extremes.find(e => e.t > now && e.type === 'Low');
+  $('high').innerHTML = fmtExt(nextH);
+  $('low').innerHTML = fmtExt(nextL);
+  drawChart(now);
+}
+
+// Rafraîchit l'affichage (heure, hauteur) toutes les 30 s
+setInterval(() => { if (data && pos) show(); }, 30000);
+</script>
+</body>
+</html>
